@@ -119,6 +119,12 @@ describe('Phase 2 reliability: SQS pipeline, crash recovery, retries, 410, and 4
         });
         expect(staleRes.outcome).toBe('stale_ignored');
 
+        // Drain and deliver del2Id (leaseToken=2) before testing in-flight stale_result_rejected
+        const del2Processed = await pollWorkerOnce(workerPool, queue, { waitTimeSeconds: 1 });
+        expect(del2Processed).toHaveLength(1);
+        expect(del2Processed[0]?.deliveryId).toBe(del2Id);
+        expect(del2Processed[0]?.outcome).toBe('succeeded');
+
         // Also test stale_result_rejected when lease expires while worker is executing HTTP send
         const acceptSlow = await request(ingestionApp)
           .post('/v1/events')
@@ -134,6 +140,7 @@ describe('Phase 2 reliability: SQS pipeline, crash recovery, retries, 410, and 4
         await runSchedulerTick(schedulerPool, queue);
         const slowMsgs = await queue.receiveDeliveries(1, 1);
         expect(slowMsgs).toHaveLength(1);
+        expect(slowMsgs[0]?.payload.deliveryId).toBe(delSlowId);
 
         await request(receiverApp)
           .post('/_control')
@@ -160,10 +167,9 @@ describe('Phase 2 reliability: SQS pipeline, crash recovery, retries, 410, and 4
         await queue.deleteDelivery(slowMsgs[0]!.receiptHandle);
 
         await request(receiverApp).post('/_reset');
-        const msgs2Retry = await queue.receiveDeliveries(10, 1);
-        for (const m of msgs2Retry) {
-          const res = await processDeliveryMessage(workerPool, m.payload);
-          if (res.deleteMessage) await queue.deleteDelivery(m.receiptHandle);
+        for (let i = 0; i < 5; i++) {
+          const batch = await pollWorkerOnce(workerPool, queue, { waitTimeSeconds: 1 });
+          if (batch.some((b) => b.deliveryId === delSlowId && b.outcome === 'succeeded')) break;
         }
         const del2Final = await migratorPool.query<{ status: string }>(
           'select status from deliveries where id = $1',
@@ -290,7 +296,7 @@ describe('Phase 2 reliability: SQS pipeline, crash recovery, retries, 410, and 4
           workerPool.end(),
         ]);
       }
-    });
+    }, 30_000);
   } else {
     it('exports SQS worker functions', () => {
       expect(typeof processDeliveryMessage).toBe('function');
