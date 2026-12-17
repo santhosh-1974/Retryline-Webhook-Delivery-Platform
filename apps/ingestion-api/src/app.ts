@@ -11,12 +11,14 @@ import {
   formatOutboundPayload,
   hashApiKey,
   tryHandleOperationalRoute,
+  type IngestionRateLimiter,
   type Logger,
 } from '@retryline/shared';
 
 export interface IngestionAppDeps {
   pool: Pool | null;
   checkReady: () => Promise<boolean>;
+  rateLimiter?: IngestionRateLimiter;
   metrics?: MetricsRegistry;
   logger?: Logger;
 }
@@ -98,6 +100,15 @@ export function createIngestionApp(deps: IngestionAppDeps): Express {
       if (!auth) {
         res.status(401).json(errorBody('unauthorized', 'Invalid or missing API key'));
         return;
+      }
+
+      if (deps.rateLimiter) {
+        const decision = await deps.rateLimiter.checkIngestionLimit(auth.applicationId);
+        if (!decision.allowed) {
+          res.setHeader('Retry-After', String(decision.retryAfterSeconds));
+          res.status(429).json(errorBody('rate_limited', 'Rate limit exceeded'));
+          return;
+        }
       }
 
       const idempotencyKey = req.header('idempotency-key');
@@ -260,6 +271,15 @@ export function createIngestionApp(deps: IngestionAppDeps): Express {
       if (!auth) {
         res.status(401).json(errorBody('unauthorized', 'Invalid or missing API key'));
         return;
+      }
+
+      if (deps.rateLimiter) {
+        const decision = await deps.rateLimiter.checkIngestionLimit(auth.applicationId);
+        if (!decision.allowed) {
+          res.setHeader('Retry-After', String(decision.retryAfterSeconds));
+          res.status(429).json(errorBody('rate_limited', 'Rate limit exceeded'));
+          return;
+        }
       }
 
       const eventResult = await deps.pool.query<{

@@ -125,6 +125,36 @@ export {
   type SqsConfig,
 } from './sqs.js';
 
+export { decryptSecret, encryptSecret, parseEncryptionKey } from './crypto.js';
+
+export {
+  computeWebhookSignatureToken,
+  decodeEndpointSecret,
+  signWebhookPayload,
+  verifyWebhookSignature,
+  type VerifyWebhookSignatureInput,
+} from './signing.js';
+
+export {
+  SsrfBlockedError,
+  isBlockedIpAddress,
+  resolveSafeEndpointAddress,
+  sendSafeWebhookRequest,
+  validateEndpointUrl,
+  type DnsLookupFn,
+  type LookupAddress,
+  type SafeWebhookRequestOptions,
+  type SafeWebhookResponse,
+} from './ssrf.js';
+
+export {
+  RedisRateLimiter,
+  createRedisClient,
+  type IngestionRateLimiter,
+  type LoginRateLimiter,
+  type RateLimitDecision,
+} from './rate-limit.js';
+
 export interface LogFields {
   eventId?: string;
   deliveryId?: string;

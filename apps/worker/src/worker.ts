@@ -1,18 +1,26 @@
 import type { Pool } from '@retryline/db';
 import {
   MAX_DELIVERY_ATTEMPTS,
+  SsrfBlockedError,
   computeRetryDelayMs,
   createId,
   createLogger,
+  decryptSecret,
   parseRetryAfterMs,
+  sendSafeWebhookRequest,
+  signWebhookPayload,
   type DeliveryQueue,
   type DeliveryQueueMessage,
+  type DnsLookupFn,
   type Logger,
 } from '@retryline/shared';
 
 const MAX_RESPONSE_EXCERPT_CHARS = 4096;
 
 export interface WorkerProcessOptions {
+  encryptionKey: Buffer;
+  allowInsecureTargets?: boolean;
+  lookupFn?: DnsLookupFn;
   simulateCrashBeforeCommit?: boolean;
   randomFn?: () => number;
   logger?: Logger;
@@ -26,11 +34,6 @@ export interface WorkerProcessResult {
   statusCode: number | null;
 }
 
-async function readTruncatedText(response: Response, limit: number): Promise<string> {
-  const text = await response.text();
-  return text.length > limit ? text.slice(0, limit) : text;
-}
-
 /**
  * Process a single `{ deliveryId, leaseToken }` SQS message:
  * 1. Atomically transition `queued` -> `delivering` when `lease_token` matches, and insert attempt row.
@@ -40,7 +43,7 @@ async function readTruncatedText(response: Response, limit: number): Promise<str
 export async function processDeliveryMessage(
   pool: Pool,
   message: DeliveryQueueMessage,
-  options: WorkerProcessOptions = {},
+  options: WorkerProcessOptions,
 ): Promise<WorkerProcessResult> {
   const logger = options.logger ?? createLogger('worker');
 
@@ -52,6 +55,9 @@ export async function processDeliveryMessage(
     endpointId: string;
     url: string;
     payloadText: string;
+    secretEncrypted: Buffer;
+    previousSecretEncrypted: Buffer | null;
+    previousSecretExpiresAt: Date | null;
   };
 
   try {
@@ -64,6 +70,9 @@ export async function processDeliveryMessage(
       attempt_count: number;
       url: string;
       payload_text: string;
+      secret_encrypted: Buffer;
+      previous_secret_encrypted: Buffer | null;
+      previous_secret_expires_at: Date | null;
     }>(
       `update deliveries d
        set status = 'delivering',
@@ -80,7 +89,10 @@ export async function processDeliveryMessage(
          d.endpoint_id,
          d.attempt_count,
          ep.url,
-         ev.payload_text`,
+         ev.payload_text,
+         ep.secret_encrypted,
+         ep.previous_secret_encrypted,
+         ep.previous_secret_expires_at`,
       [message.deliveryId, message.leaseToken],
     );
 
@@ -112,6 +124,9 @@ export async function processDeliveryMessage(
       endpointId: row.endpoint_id,
       url: row.url,
       payloadText: row.payload_text,
+      secretEncrypted: row.secret_encrypted,
+      previousSecretEncrypted: row.previous_secret_encrypted,
+      previousSecretExpiresAt: row.previous_secret_expires_at,
     };
   } catch (error) {
     await claimClient.query('rollback');
@@ -120,7 +135,7 @@ export async function processDeliveryMessage(
     claimClient.release();
   }
 
-  // Step 2: Send HTTP request with 10s timeout
+  // Step 2: Decrypt signing secret(s), sign payload, and send safe HTTP request with 10s timeout
   const startedAt = Date.now();
   let statusCode: number | null = null;
   let errorCode: string | null = null;
@@ -128,26 +143,50 @@ export async function processDeliveryMessage(
   let retryAfterHeader: string | null = null;
 
   try {
-    const timestamp = Math.floor(Date.now() / 1000).toString();
-    const response = await fetch(claimed.url, {
-      method: 'POST',
+    const secrets = [decryptSecret(claimed.secretEncrypted, options.encryptionKey)];
+    if (
+      claimed.previousSecretEncrypted &&
+      claimed.previousSecretExpiresAt &&
+      claimed.previousSecretExpiresAt.getTime() > Date.now()
+    ) {
+      secrets.push(decryptSecret(claimed.previousSecretEncrypted, options.encryptionKey));
+    }
+
+    const timestampSeconds = Math.floor(Date.now() / 1000);
+    const signatureHeader = signWebhookPayload(
+      claimed.eventId,
+      timestampSeconds,
+      claimed.payloadText,
+      secrets,
+    );
+
+    const response = await sendSafeWebhookRequest({
+      url: claimed.url,
       headers: {
         'content-type': 'application/json',
         'webhook-id': claimed.eventId,
-        'webhook-timestamp': timestamp,
+        'webhook-timestamp': String(timestampSeconds),
+        'webhook-signature': signatureHeader,
       },
       body: claimed.payloadText,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(10_000),
+      timeoutMs: 10_000,
+      maxResponseChars: MAX_RESPONSE_EXCERPT_CHARS,
+      allowInsecureTargets: options.allowInsecureTargets ?? false,
+      lookupFn: options.lookupFn,
     });
 
-    statusCode = response.status;
-    retryAfterHeader = response.headers.get('retry-after');
-    responseExcerpt = await readTruncatedText(response, MAX_RESPONSE_EXCERPT_CHARS);
+    statusCode = response.statusCode;
+    retryAfterHeader = response.retryAfterHeader;
+    responseExcerpt = response.responseExcerpt;
   } catch (error) {
-    const err = error as { code?: string; name?: string; message?: string };
-    errorCode = err.code ?? err.name ?? 'NETWORK_ERROR';
-    responseExcerpt = (err.message ?? 'Request failed').slice(0, MAX_RESPONSE_EXCERPT_CHARS);
+    if (error instanceof SsrfBlockedError) {
+      errorCode = error.code;
+      responseExcerpt = error.message.slice(0, MAX_RESPONSE_EXCERPT_CHARS);
+    } else {
+      const err = error as { code?: string; name?: string; message?: string };
+      errorCode = err.code ?? err.name ?? 'NETWORK_ERROR';
+      responseExcerpt = (err.message ?? 'Request failed').slice(0, MAX_RESPONSE_EXCERPT_CHARS);
+    }
   }
 
   const durationMs = Date.now() - startedAt;
@@ -317,7 +356,7 @@ export async function processDeliveryMessage(
 export async function pollWorkerOnce(
   pool: Pool,
   queue: DeliveryQueue,
-  options: WorkerProcessOptions & { maxMessages?: number; waitTimeSeconds?: number } = {},
+  options: WorkerProcessOptions & { maxMessages?: number; waitTimeSeconds?: number },
 ): Promise<WorkerProcessResult[]> {
   const messages = await queue.receiveDeliveries(
     options.maxMessages ?? 10,

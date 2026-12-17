@@ -5,6 +5,7 @@ import {
   createLogger,
   createSqsClient,
   ensureDeliveryQueue,
+  parseEncryptionKey,
 } from '@retryline/shared';
 import { createWorkerHealthServer } from './health.js';
 import { pollWorkerOnce } from './worker.js';
@@ -21,6 +22,10 @@ server.listen(config.WORKER_HEALTH_PORT, () => {
 
 async function startWorker(): Promise<void> {
   if (!pool) return;
+  if (!config.SIGNING_KEY_ENCRYPTION_KEY) {
+    throw new Error('SIGNING_KEY_ENCRYPTION_KEY is required to start worker');
+  }
+  const encryptionKey = parseEncryptionKey(config.SIGNING_KEY_ENCRYPTION_KEY);
 
   const sqsClient = createSqsClient({
     region: config.SQS_REGION,
@@ -36,7 +41,13 @@ async function startWorker(): Promise<void> {
   const loop = async (): Promise<void> => {
     while (!stopped) {
       try {
-        await pollWorkerOnce(pool, queue, { maxMessages: 10, waitTimeSeconds: 5, logger });
+        await pollWorkerOnce(pool, queue, {
+          encryptionKey,
+          allowInsecureTargets: config.ALLOW_INSECURE_TARGETS,
+          maxMessages: 10,
+          waitTimeSeconds: 5,
+          logger,
+        });
       } catch (error) {
         logger.error('worker poll error', {
           error: error instanceof Error ? error.message : String(error),

@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { parseEnvConfig } from '@retryline/config';
-import { createId, generateApiKey } from '@retryline/shared';
+import {
+  createId,
+  encryptSecret,
+  generateApiKey,
+  generateEndpointSecret,
+  parseEncryptionKey,
+} from '@retryline/shared';
 import { createPool, type Pool } from './index.js';
 
 export interface DevSeedOptions {
@@ -10,6 +16,8 @@ export interface DevSeedOptions {
   endpointUrl?: string;
   eventTypes?: string[];
   rawApiKey?: string;
+  signingSecret?: string;
+  encryptionKeyHex?: string;
   secretEncrypted?: Buffer;
 }
 
@@ -19,6 +27,8 @@ export interface DevSeedResult {
   endpointId: string;
   apiKeyId: string;
   rawApiKey: string;
+  signingSecret: string;
+  encryptionKeyHex: string;
 }
 
 /**
@@ -47,7 +57,13 @@ export async function seedDevFixtures(
   const applicationId = createId('app');
   const endpointId = createId('ep');
   const apiKeyId = createId('key');
-  const secretEncrypted = options.secretEncrypted ?? crypto.randomBytes(32);
+  const signingSecret = options.signingSecret ?? generateEndpointSecret();
+  const encryptionKeyHex =
+    options.encryptionKeyHex ??
+    process.env.SIGNING_KEY_ENCRYPTION_KEY ??
+    crypto.randomBytes(32).toString('hex');
+  const secretEncrypted =
+    options.secretEncrypted ?? encryptSecret(signingSecret, parseEncryptionKey(encryptionKeyHex));
 
   const client = await pool.connect();
   try {
@@ -91,6 +107,8 @@ export async function seedDevFixtures(
       endpointId,
       apiKeyId,
       rawApiKey,
+      signingSecret,
+      encryptionKeyHex,
     };
   } catch (error) {
     await client.query('rollback');

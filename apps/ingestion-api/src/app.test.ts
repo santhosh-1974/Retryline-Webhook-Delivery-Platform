@@ -1,6 +1,7 @@
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import { createPool, pingDb, seedDevFixtures } from '@retryline/db';
+import { RedisRateLimiter, createRedisClient } from '@retryline/shared';
 import { createIngestionApp } from './app.js';
 
 describe('ingestion-api operational and validation paths', () => {
@@ -125,6 +126,54 @@ describe('ingestion-api operational and validation paths', () => {
           [seeded.applicationId, concurrentKey],
         );
         expect(countRes.rows[0]?.cnt).toBe(1);
+
+        // Revoked key is rejected on the next request
+        await migratorPool.query('update api_keys set revoked_at = now() where id = $1', [
+          seeded.apiKeyId,
+        ]);
+        const revokedRes = await request(app)
+          .post('/v1/events')
+          .set('authorization', `Bearer ${seeded.rawApiKey}`)
+          .set('idempotency-key', `revoked-${Date.now()}`)
+          .send({ type: 'order.paid', data: { id: 'after-revoke' } });
+        expect(revokedRes.status).toBe(401);
+
+        // Rate limit returns 429 with Retry-After
+        if (process.env.REDIS_URL) {
+          await migratorPool.query('update api_keys set revoked_at = null where id = $1', [
+            seeded.apiKeyId,
+          ]);
+          const redis = createRedisClient(process.env.REDIS_URL);
+          try {
+            const limitedApp = createIngestionApp({
+              pool: ingestionPool,
+              checkReady: () => pingDb(ingestionPool),
+              rateLimiter: {
+                checkIngestionLimit: (appId) =>
+                  new RedisRateLimiter(redis).checkIngestionLimit(appId, 2),
+              },
+            });
+
+            for (let i = 0; i < 2; i++) {
+              const okRes = await request(limitedApp)
+                .post('/v1/events')
+                .set('authorization', `Bearer ${seeded.rawApiKey}`)
+                .set('idempotency-key', `rl-ok-${i}-${Date.now()}`)
+                .send({ type: 'order.paid', data: { i } });
+              expect(okRes.status).toBe(202);
+            }
+
+            const blockedRes = await request(limitedApp)
+              .post('/v1/events')
+              .set('authorization', `Bearer ${seeded.rawApiKey}`)
+              .set('idempotency-key', `rl-block-${Date.now()}`)
+              .send({ type: 'order.paid', data: { i: 3 } });
+            expect(blockedRes.status).toBe(429);
+            expect(Number(blockedRes.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+          } finally {
+            await redis.quit();
+          }
+        }
       } finally {
         if (userId) {
           await migratorPool.query('delete from users where id = $1', [userId]);
