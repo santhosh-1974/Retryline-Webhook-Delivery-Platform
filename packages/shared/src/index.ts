@@ -107,6 +107,24 @@ export function generateEndpointSecret(): string {
   return `whsec_${crypto.randomBytes(32).toString('base64')}`;
 }
 
+export {
+  MAX_DELIVERY_ATTEMPTS,
+  MAX_RETRY_AFTER_MS,
+  RETRY_DELAYS_SECONDS,
+  computeRetryDelayMs,
+  parseRetryAfterMs,
+} from './retry.js';
+
+export {
+  SqsDeliveryQueue,
+  createSqsClient,
+  ensureDeliveryQueue,
+  type DeliveryQueue,
+  type DeliveryQueueMessage,
+  type ReceivedQueueMessage,
+  type SqsConfig,
+} from './sqs.js';
+
 export interface LogFields {
   eventId?: string;
   deliveryId?: string;

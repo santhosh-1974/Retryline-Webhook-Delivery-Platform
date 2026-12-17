@@ -1,8 +1,13 @@
 import { parseEnvConfig } from '@retryline/config';
 import { createPool, pingDb } from '@retryline/db';
-import { createLogger } from '@retryline/shared';
+import {
+  SqsDeliveryQueue,
+  createLogger,
+  createSqsClient,
+  ensureDeliveryQueue,
+} from '@retryline/shared';
 import { createWorkerHealthServer } from './health.js';
-import { processOnePendingDelivery } from './phase1-worker.js';
+import { pollWorkerOnce } from './worker.js';
 
 const config = parseEnvConfig();
 const logger = createLogger('worker');
@@ -14,17 +19,26 @@ server.listen(config.WORKER_HEALTH_PORT, () => {
   logger.info('worker health server listening', { port: config.WORKER_HEALTH_PORT });
 });
 
-if (pool) {
+async function startWorker(): Promise<void> {
+  if (!pool) return;
+
+  const sqsClient = createSqsClient({
+    region: config.SQS_REGION,
+    endpoint: config.SQS_ENDPOINT,
+  });
+  const queueUrl =
+    config.SQS_QUEUE_URL && !config.SQS_ENDPOINT
+      ? config.SQS_QUEUE_URL
+      : await ensureDeliveryQueue(sqsClient, 'retryline-deliveries');
+  const queue = new SqsDeliveryQueue(sqsClient, queueUrl);
+
   let stopped = false;
-  const poll = async (): Promise<void> => {
+  const loop = async (): Promise<void> => {
     while (!stopped) {
       try {
-        const processed = await processOnePendingDelivery(pool, logger);
-        if (!processed) {
-          await new Promise((resolve) => setTimeout(resolve, 250));
-        }
+        await pollWorkerOnce(pool, queue, { maxMessages: 10, waitTimeSeconds: 5, logger });
       } catch (error) {
-        logger.error('phase 1 worker loop error', {
+        logger.error('worker poll error', {
           error: error instanceof Error ? error.message : String(error),
         });
         await new Promise((resolve) => setTimeout(resolve, 500));
@@ -32,10 +46,12 @@ if (pool) {
     }
   };
 
-  void poll();
+  void loop();
 
   process.on('SIGTERM', () => {
     stopped = true;
     server.close();
   });
 }
+
+void startWorker();

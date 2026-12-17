@@ -3,6 +3,7 @@ import {
   MetricsRegistry,
   canonicalJson,
   computeRequestHash,
+  computeRetryDelayMs,
   createEventBodySchema,
   createId,
   errorBody,
@@ -10,6 +11,7 @@ import {
   generateApiKey,
   generateEndpointSecret,
   hashApiKey,
+  parseRetryAfterMs,
 } from './index.js';
 
 describe('shared helpers', () => {
@@ -84,5 +86,23 @@ describe('shared helpers', () => {
     const secret = generateEndpointSecret();
     expect(secret.startsWith('whsec_')).toBe(true);
     expect(Buffer.from(secret.slice(6), 'base64').length).toBe(32);
+  });
+
+  it('computes retry schedule delays with +/- 20% jitter and caps Retry-After at 24h', () => {
+    expect(computeRetryDelayMs(1, () => 0)).toBe(48_000);
+    expect(computeRetryDelayMs(1, () => 0.5)).toBe(60_000);
+    expect(computeRetryDelayMs(1, () => 1)).toBe(72_000);
+    expect(computeRetryDelayMs(7, () => 0.5)).toBe(86_400_000);
+    expect(computeRetryDelayMs(99, () => 0.5)).toBe(86_400_000);
+
+    expect(parseRetryAfterMs('120')).toBe(120_000);
+    expect(parseRetryAfterMs('999999')).toBe(86_400_000);
+    expect(
+      parseRetryAfterMs(
+        'Wed, 21 Oct 2015 07:28:00 GMT',
+        Date.parse('Wed, 21 Oct 2015 07:27:00 GMT'),
+      ),
+    ).toBe(60_000);
+    expect(parseRetryAfterMs('invalid')).toBeNull();
   });
 });

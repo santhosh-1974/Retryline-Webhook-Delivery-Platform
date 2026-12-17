@@ -139,10 +139,12 @@ export function createIngestionApp(deps: IngestionAppDeps): Express {
       try {
         await client.query('begin');
 
-        await client.query(
+        const insertEventRes = await client.query<{ id: string }>(
           `insert into events (
              id, application_id, type, payload_text, request_hash, idempotency_key, ordering_key, created_at
-           ) values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8)
+           on conflict (application_id, idempotency_key) do nothing
+           returning id`,
           [
             eventId,
             auth.applicationId,
@@ -154,6 +156,46 @@ export function createIngestionApp(deps: IngestionAppDeps): Express {
             createdAt,
           ],
         );
+
+        if (insertEventRes.rows.length === 0) {
+          const existingRes = await client.query<{ id: string; request_hash: string }>(
+            `select id, request_hash
+             from events
+             where application_id = $1 and idempotency_key = $2`,
+            [auth.applicationId, idempotencyKey],
+          );
+          const existing = existingRes.rows[0];
+          if (!existing) {
+            await client.query('rollback');
+            res
+              .status(409)
+              .json(errorBody('idempotency_conflict', 'Conflicting idempotency state'));
+            return;
+          }
+          if (existing.request_hash !== requestHash) {
+            await client.query('rollback');
+            res
+              .status(409)
+              .json(
+                errorBody(
+                  'idempotency_conflict',
+                  'Idempotency-Key already used with a different request body',
+                ),
+              );
+            return;
+          }
+
+          const countRes = await client.query<{ cnt: number }>(
+            `select count(*)::int as cnt from deliveries where event_id = $1`,
+            [existing.id],
+          );
+          await client.query('commit');
+          res.status(202).json({
+            id: existing.id,
+            deliveries: countRes.rows[0]?.cnt ?? 0,
+          });
+          return;
+        }
 
         const endpointsResult = await client.query<{ id: string }>(
           `select id

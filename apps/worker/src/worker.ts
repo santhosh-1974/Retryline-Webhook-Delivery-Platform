@@ -1,0 +1,336 @@
+import type { Pool } from '@retryline/db';
+import {
+  MAX_DELIVERY_ATTEMPTS,
+  computeRetryDelayMs,
+  createId,
+  createLogger,
+  parseRetryAfterMs,
+  type DeliveryQueue,
+  type DeliveryQueueMessage,
+  type Logger,
+} from '@retryline/shared';
+
+const MAX_RESPONSE_EXCERPT_CHARS = 4096;
+
+export interface WorkerProcessOptions {
+  simulateCrashBeforeCommit?: boolean;
+  randomFn?: () => number;
+  logger?: Logger;
+}
+
+export interface WorkerProcessResult {
+  deliveryId: string;
+  leaseToken: string;
+  outcome: 'succeeded' | 'retrying' | 'dead' | 'stale_ignored' | 'stale_result_rejected';
+  deleteMessage: boolean;
+  statusCode: number | null;
+}
+
+async function readTruncatedText(response: Response, limit: number): Promise<string> {
+  const text = await response.text();
+  return text.length > limit ? text.slice(0, limit) : text;
+}
+
+/**
+ * Process a single `{ deliveryId, leaseToken }` SQS message:
+ * 1. Atomically transition `queued` -> `delivering` when `lease_token` matches, and insert attempt row.
+ * 2. Send outbound HTTP POST with a 10 s timeout.
+ * 3. Atomically commit result only if `lease_token` still matches and status is `delivering`.
+ */
+export async function processDeliveryMessage(
+  pool: Pool,
+  message: DeliveryQueueMessage,
+  options: WorkerProcessOptions = {},
+): Promise<WorkerProcessResult> {
+  const logger = options.logger ?? createLogger('worker');
+
+  // Step 1: Claim queued -> delivering
+  const claimClient = await pool.connect();
+  let claimed: {
+    deliveryId: string;
+    eventId: string;
+    endpointId: string;
+    url: string;
+    payloadText: string;
+  };
+
+  try {
+    await claimClient.query('begin');
+
+    const claimRes = await claimClient.query<{
+      delivery_id: string;
+      event_id: string;
+      endpoint_id: string;
+      attempt_count: number;
+      url: string;
+      payload_text: string;
+    }>(
+      `update deliveries d
+       set status = 'delivering',
+           lease_expires_at = now() + interval '60 seconds'
+       from endpoints ep, events ev
+       where d.id = $1
+         and d.lease_token = $2
+         and d.status = 'queued'
+         and ep.id = d.endpoint_id
+         and ev.id = d.event_id
+       returning
+         d.id as delivery_id,
+         d.event_id,
+         d.endpoint_id,
+         d.attempt_count,
+         ep.url,
+         ev.payload_text`,
+      [message.deliveryId, message.leaseToken],
+    );
+
+    const row = claimRes.rows[0];
+    if (!row) {
+      await claimClient.query('commit');
+      return {
+        deliveryId: message.deliveryId,
+        leaseToken: message.leaseToken,
+        outcome: 'stale_ignored',
+        deleteMessage: true,
+        statusCode: null,
+      };
+    }
+
+    const attemptId = createId('att');
+    const attemptNumber = row.attempt_count + 1;
+
+    await claimClient.query(
+      `insert into delivery_attempts (id, delivery_id, lease_token, attempt_number)
+       values ($1, $2, $3, $4)`,
+      [attemptId, row.delivery_id, message.leaseToken, attemptNumber],
+    );
+
+    await claimClient.query('commit');
+    claimed = {
+      deliveryId: row.delivery_id,
+      eventId: row.event_id,
+      endpointId: row.endpoint_id,
+      url: row.url,
+      payloadText: row.payload_text,
+    };
+  } catch (error) {
+    await claimClient.query('rollback');
+    throw error;
+  } finally {
+    claimClient.release();
+  }
+
+  // Step 2: Send HTTP request with 10s timeout
+  const startedAt = Date.now();
+  let statusCode: number | null = null;
+  let errorCode: string | null = null;
+  let responseExcerpt: string;
+  let retryAfterHeader: string | null = null;
+
+  try {
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const response = await fetch(claimed.url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'webhook-id': claimed.eventId,
+        'webhook-timestamp': timestamp,
+      },
+      body: claimed.payloadText,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    statusCode = response.status;
+    retryAfterHeader = response.headers.get('retry-after');
+    responseExcerpt = await readTruncatedText(response, MAX_RESPONSE_EXCERPT_CHARS);
+  } catch (error) {
+    const err = error as { code?: string; name?: string; message?: string };
+    errorCode = err.code ?? err.name ?? 'NETWORK_ERROR';
+    responseExcerpt = (err.message ?? 'Request failed').slice(0, MAX_RESPONSE_EXCERPT_CHARS);
+  }
+
+  const durationMs = Date.now() - startedAt;
+
+  if (options.simulateCrashBeforeCommit) {
+    throw new Error('Simulated worker crash after HTTP send and before commit');
+  }
+
+  // Step 3: Commit result atomically guarded by lease_token and status='delivering'
+  const finishClient = await pool.connect();
+  let outcome: 'succeeded' | 'retrying' | 'dead' | 'stale_result_rejected';
+
+  try {
+    await finishClient.query('begin');
+
+    const lockRes = await finishClient.query<{
+      attempt_count: number;
+      expires_at: Date;
+    }>(
+      `select attempt_count, expires_at
+       from deliveries
+       where id = $1
+         and lease_token = $2
+         and status = 'delivering'
+       for update`,
+      [claimed.deliveryId, message.leaseToken],
+    );
+
+    const locked = lockRes.rows[0];
+    if (!locked) {
+      await finishClient.query('rollback');
+      logger.warn('rejected stale worker result due to lease mismatch', {
+        eventId: claimed.eventId,
+        deliveryId: claimed.deliveryId,
+      });
+      return {
+        deliveryId: claimed.deliveryId,
+        leaseToken: message.leaseToken,
+        outcome: 'stale_result_rejected',
+        deleteMessage: true,
+        statusCode,
+      };
+    }
+
+    const newAttemptCount = locked.attempt_count + 1;
+    const isSuccess = statusCode !== null && statusCode >= 200 && statusCode < 300;
+
+    if (isSuccess) {
+      outcome = 'succeeded';
+      await finishClient.query(
+        `update deliveries
+         set status = 'succeeded',
+             attempt_count = $2,
+             lease_expires_at = null,
+             completed_at = now()
+         where id = $1`,
+        [claimed.deliveryId, newAttemptCount],
+      );
+    } else if (statusCode === 410) {
+      outcome = 'dead';
+      await finishClient.query(
+        `update endpoints
+         set status = 'disabled',
+             disabled_reason = '410 Gone'
+         where id = $1`,
+        [claimed.endpointId],
+      );
+      await finishClient.query(
+        `update deliveries
+         set status = 'dead',
+             attempt_count = $2,
+             lease_expires_at = null,
+             completed_at = now()
+         where id = $1`,
+        [claimed.deliveryId, newAttemptCount],
+      );
+      await finishClient.query(
+        `update deliveries
+         set status = 'dead',
+             completed_at = now()
+         where endpoint_id = $1
+           and status = 'pending'
+           and id != $2`,
+        [claimed.endpointId, claimed.deliveryId],
+      );
+    } else {
+      const retryAfterMs =
+        statusCode === 429 ? parseRetryAfterMs(retryAfterHeader, Date.now()) : null;
+      const delayMs = retryAfterMs ?? computeRetryDelayMs(newAttemptCount, options.randomFn);
+      const nowMs = Date.now();
+      const shouldDie =
+        newAttemptCount >= MAX_DELIVERY_ATTEMPTS || nowMs >= locked.expires_at.getTime();
+
+      if (shouldDie) {
+        outcome = 'dead';
+        await finishClient.query(
+          `update deliveries
+           set status = 'dead',
+               attempt_count = $2,
+               lease_expires_at = null,
+               completed_at = now()
+           where id = $1`,
+          [claimed.deliveryId, newAttemptCount],
+        );
+      } else {
+        outcome = 'retrying';
+        const nextAttemptAt = new Date(nowMs + delayMs);
+        await finishClient.query(
+          `update deliveries
+           set status = 'pending',
+               attempt_count = $2,
+               next_attempt_at = $3,
+               lease_expires_at = null
+           where id = $1`,
+          [claimed.deliveryId, newAttemptCount, nextAttemptAt],
+        );
+      }
+    }
+
+    await finishClient.query(
+      `update delivery_attempts
+       set finished_at = now(),
+           result = $3,
+           status_code = $4,
+           error_code = $5,
+           response_excerpt = $6,
+           duration_ms = $7
+       where delivery_id = $1
+         and lease_token = $2`,
+      [
+        claimed.deliveryId,
+        message.leaseToken,
+        isSuccess ? 'success' : 'failure',
+        statusCode,
+        errorCode,
+        responseExcerpt,
+        durationMs,
+      ],
+    );
+
+    await finishClient.query('commit');
+  } catch (error) {
+    await finishClient.query('rollback');
+    throw error;
+  } finally {
+    finishClient.release();
+  }
+
+  logger.info('delivery attempt recorded', {
+    eventId: claimed.eventId,
+    deliveryId: claimed.deliveryId,
+    outcome,
+    statusCode,
+    durationMs,
+  });
+
+  return {
+    deliveryId: claimed.deliveryId,
+    leaseToken: message.leaseToken,
+    outcome,
+    deleteMessage: true,
+    statusCode,
+  };
+}
+
+/** Receive one batch from SQS, process each message, and delete from SQS after DB commit. */
+export async function pollWorkerOnce(
+  pool: Pool,
+  queue: DeliveryQueue,
+  options: WorkerProcessOptions & { maxMessages?: number; waitTimeSeconds?: number } = {},
+): Promise<WorkerProcessResult[]> {
+  const messages = await queue.receiveDeliveries(
+    options.maxMessages ?? 10,
+    options.waitTimeSeconds ?? 1,
+  );
+
+  const results: WorkerProcessResult[] = [];
+  for (const msg of messages) {
+    const res = await processDeliveryMessage(pool, msg.payload, options);
+    if (res.deleteMessage) {
+      await queue.deleteDelivery(msg.receiptHandle);
+    }
+    results.push(res);
+  }
+  return results;
+}

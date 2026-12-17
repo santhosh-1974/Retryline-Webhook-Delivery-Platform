@@ -1,5 +1,6 @@
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
+import { createPool, pingDb, seedDevFixtures } from '@retryline/db';
 import { createIngestionApp } from './app.js';
 
 describe('ingestion-api operational and validation paths', () => {
@@ -53,4 +54,83 @@ describe('ingestion-api operational and validation paths', () => {
     expect(res.status).toBe(413);
     expect(res.body.error.code).toBe('payload_too_large');
   });
+
+  if (process.env.DATABASE_URL_MIGRATOR) {
+    it('enforces idempotency for sequential, conflicting, and concurrent duplicate keys', async () => {
+      const migratorPool = createPool(process.env.DATABASE_URL_MIGRATOR!, 2);
+      const ingestionPool = createPool(
+        process.env.DATABASE_URL_INGESTION ?? process.env.DATABASE_URL_MIGRATOR!,
+        10,
+      );
+
+      let userId = '';
+      try {
+        const seeded = await seedDevFixtures(migratorPool, {
+          email: `idem-${Date.now()}@retryline.local`,
+          applicationName: `idem-app-${Date.now()}`,
+          endpointUrl: 'http://127.0.0.1:3005/webhook',
+        });
+        userId = seeded.userId;
+
+        const app = createIngestionApp({
+          pool: ingestionPool,
+          checkReady: () => pingDb(ingestionPool),
+        });
+
+        const key = `idem-seq-${Date.now()}`;
+        const first = await request(app)
+          .post('/v1/events')
+          .set('authorization', `Bearer ${seeded.rawApiKey}`)
+          .set('idempotency-key', key)
+          .send({ type: 'order.paid', data: { b: 2, a: 1 } });
+        expect(first.status).toBe(202);
+
+        // Same key and logically identical body (different JSON key order) returns original event.
+        const replay = await request(app)
+          .post('/v1/events')
+          .set('authorization', `Bearer ${seeded.rawApiKey}`)
+          .set('idempotency-key', key)
+          .send({ type: 'order.paid', data: { a: 1, b: 2 } });
+        expect(replay.status).toBe(202);
+        expect(replay.body).toEqual(first.body);
+
+        // Same key with different body returns 409 conflict.
+        const conflict = await request(app)
+          .post('/v1/events')
+          .set('authorization', `Bearer ${seeded.rawApiKey}`)
+          .set('idempotency-key', key)
+          .send({ type: 'order.paid', data: { a: 1, b: 999 } });
+        expect(conflict.status).toBe(409);
+        expect(conflict.body.error.code).toBe('idempotency_conflict');
+
+        // Concurrent duplicates create exactly one event.
+        const concurrentKey = `idem-conc-${Date.now()}`;
+        const responses = await Promise.all(
+          Array.from({ length: 10 }, () =>
+            request(app)
+              .post('/v1/events')
+              .set('authorization', `Bearer ${seeded.rawApiKey}`)
+              .set('idempotency-key', concurrentKey)
+              .send({ type: 'order.paid', data: { orderId: 'concurrent-1' } }),
+          ),
+        );
+        for (const res of responses) {
+          expect(res.status).toBe(202);
+          expect(res.body.id).toBe(responses[0]!.body.id);
+          expect(res.body.deliveries).toBe(1);
+        }
+
+        const countRes = await migratorPool.query<{ cnt: number }>(
+          'select count(*)::int as cnt from events where application_id = $1 and idempotency_key = $2',
+          [seeded.applicationId, concurrentKey],
+        );
+        expect(countRes.rows[0]?.cnt).toBe(1);
+      } finally {
+        if (userId) {
+          await migratorPool.query('delete from users where id = $1', [userId]);
+        }
+        await Promise.all([migratorPool.end(), ingestionPool.end()]);
+      }
+    });
+  }
 });
