@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import net from 'node:net';
+import { z } from 'zod';
 
 export type IdPrefix = 'usr' | 'app' | 'key' | 'ep' | 'evt' | 'del' | 'att';
 
@@ -57,6 +58,53 @@ export function computeRequestHash(input: EventRequestHashInput): string {
     orderingKey: input.orderingKey ?? null,
   });
   return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+export const EVENT_TYPE_REGEX = /^[a-z0-9_.-]+$/;
+export const MAX_EVENT_BODY_BYTES = 256 * 1024;
+
+export const createEventBodySchema = z.object({
+  type: z.string().min(1).max(100).regex(EVENT_TYPE_REGEX, 'Event type must match ^[a-z0-9_.-]+$'),
+  data: z.record(z.string(), z.unknown()),
+  orderingKey: z.string().min(1).max(128).optional(),
+});
+
+export type CreateEventBody = z.infer<typeof createEventBodySchema>;
+
+/** Format the exact outbound webhook body string stored in `events.payload_text`. */
+export function formatOutboundPayload(
+  id: string,
+  type: string,
+  createdAtIso: string,
+  data: Record<string, unknown>,
+): string {
+  return JSON.stringify({
+    id,
+    type,
+    createdAt: createdAtIso,
+    data,
+  });
+}
+
+/** Hash a raw API key using SHA-256 hex for database lookup. */
+export function hashApiKey(rawKey: string): string {
+  return crypto.createHash('sha256').update(rawKey, 'utf8').digest('hex');
+}
+
+/** Generate a new API key (`whk_...`) along with its display prefix and SHA-256 hash. */
+export function generateApiKey(): { rawKey: string; prefix: string; keyHash: string } {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const rawKey = `whk_${token}`;
+  return {
+    rawKey,
+    prefix: rawKey.slice(0, 12),
+    keyHash: hashApiKey(rawKey),
+  };
+}
+
+/** Generate a new endpoint signing secret (`whsec_<base64 of 32 bytes>`). */
+export function generateEndpointSecret(): string {
+  return `whsec_${crypto.randomBytes(32).toString('base64')}`;
 }
 
 export interface LogFields {

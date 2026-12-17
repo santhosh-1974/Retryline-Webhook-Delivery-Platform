@@ -100,6 +100,13 @@ importers:
       '@retryline/shared':
         specifier: workspace:*
         version: link:../../packages/shared
+      express:
+        specifier: 5.3.0
+        version: 5.3.0
+    devDependencies:
+      '@types/express':
+        specifier: 5.0.6
+        version: 5.0.6
 
   apps/web:
     dependencies:
@@ -152,6 +159,9 @@ importers:
       '@retryline/config':
         specifier: workspace:*
         version: link:../config
+      '@retryline/shared':
+        specifier: workspace:*
+        version: link:../shared
       pg:
         specifier: 8.23.1
         version: 8.23.1
@@ -160,7 +170,11 @@ importers:
         specifier: 8.23.1
         version: 8.23.1
 
-  packages/shared: {}
+  packages/shared:
+    dependencies:
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
 
 packages:
 

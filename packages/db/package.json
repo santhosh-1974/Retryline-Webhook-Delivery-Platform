@@ -15,10 +15,12 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "migrate": "node dist/migrate.js",
-    "sync-roles": "node dist/sync-roles.js"
+    "sync-roles": "node dist/sync-roles.js",
+    "seed": "node dist/seed.js"
   },
   "dependencies": {
     "@retryline/config": "workspace:*",
+    "@retryline/shared": "workspace:*",
     "pg": "8.23.1"
   },
   "devDependencies": {

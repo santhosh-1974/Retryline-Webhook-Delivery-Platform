@@ -1,10 +1,16 @@
+import { pathToFileURL } from 'node:url';
 import { parseEnvConfig } from '@retryline/config';
 import { createLogger } from '@retryline/shared';
+import { createTestReceiverApp } from './app.js';
 
-export const TEST_RECEIVER_SERVICE = 'test-receiver';
+export { createTestReceiverApp } from './app.js';
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const config = parseEnvConfig();
-  const logger = createLogger(TEST_RECEIVER_SERVICE);
-  logger.info('test-receiver workspace ready', { port: config.TEST_RECEIVER_PORT });
+  const logger = createLogger('test-receiver');
+  const app = createTestReceiverApp();
+
+  app.listen(config.TEST_RECEIVER_PORT, () => {
+    logger.info('test-receiver listening', { port: config.TEST_RECEIVER_PORT });
+  });
 }

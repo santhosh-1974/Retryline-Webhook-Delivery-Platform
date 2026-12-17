@@ -3,8 +3,13 @@ import {
   MetricsRegistry,
   canonicalJson,
   computeRequestHash,
+  createEventBodySchema,
   createId,
   errorBody,
+  formatOutboundPayload,
+  generateApiKey,
+  generateEndpointSecret,
+  hashApiKey,
 } from './index.js';
 
 describe('shared helpers', () => {
@@ -51,5 +56,33 @@ describe('shared helpers', () => {
     const output = registry.format();
     expect(output).toContain('# TYPE retryline_up gauge\nretryline_up 1');
     expect(output).toContain('# TYPE retryline_requests_total counter\nretryline_requests_total 3');
+  });
+
+  it('validates event payloads, formats outbound JSON, and creates prefixed keys/secrets', () => {
+    const parsed = createEventBodySchema.parse({
+      type: 'order.paid',
+      data: { orderId: '101' },
+      orderingKey: 'order-101',
+    });
+    expect(parsed.type).toBe('order.paid');
+
+    expect(() =>
+      createEventBodySchema.parse({ type: 'Order Paid!', data: { ok: true } }),
+    ).toThrow();
+    expect(() =>
+      createEventBodySchema.parse({ type: 'order.paid', data: ['not-object'] }),
+    ).toThrow();
+
+    expect(formatOutboundPayload('evt_1', 'order.paid', '2026-01-01T00:00:00.000Z', { a: 1 })).toBe(
+      '{"id":"evt_1","type":"order.paid","createdAt":"2026-01-01T00:00:00.000Z","data":{"a":1}}',
+    );
+
+    const key = generateApiKey();
+    expect(key.rawKey.startsWith('whk_')).toBe(true);
+    expect(key.keyHash).toBe(hashApiKey(key.rawKey));
+
+    const secret = generateEndpointSecret();
+    expect(secret.startsWith('whsec_')).toBe(true);
+    expect(Buffer.from(secret.slice(6), 'base64').length).toBe(32);
   });
 });

@@ -97,3 +97,5 @@ export async function syncRolePasswords(
     client.release();
   }
 }
+
+export { seedDevFixtures, type DevSeedOptions, type DevSeedResult } from './seed.js';
