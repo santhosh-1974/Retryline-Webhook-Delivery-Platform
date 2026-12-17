@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-sqs": "3.1191.0",
+    "ioredis": "6.2.0",
     "zod": "4.6.7"
   }
 }

@@ -15,5 +15,6 @@ export default defineConfig({
   test: {
     include: ['packages/*/src/**/*.test.ts', 'apps/*/src/**/*.test.{ts,tsx}'],
     passWithNoTests: false,
+    fileParallelism: false,
   },
 });

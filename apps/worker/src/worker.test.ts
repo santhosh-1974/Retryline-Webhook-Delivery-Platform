@@ -137,10 +137,17 @@ describe('Phase 2 reliability: SQS pipeline, crash recovery, retries, 410, and 4
 
         await request(receiverApp)
           .post('/_control')
-          .send(JSON.stringify({ statusCode: 200, delayMs: 350, responseBody: '{"ok":true}' }));
+          .send(JSON.stringify({ statusCode: 200, delayMs: 600, responseBody: '{"ok":true}' }));
 
         const slowWorkerPromise = processDeliveryMessage(workerPool, slowMsgs[0]!.payload);
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        for (let i = 0; i < 40; i++) {
+          const st = await migratorPool.query<{ status: string }>(
+            'select status from deliveries where id = $1',
+            [delSlowId],
+          );
+          if (st.rows[0]?.status === 'delivering') break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
         await migratorPool.query(
           `update deliveries set lease_expires_at = now() - interval '1 second' where id = $1`,
           [delSlowId],
