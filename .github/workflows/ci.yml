@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: retryline_migrator
+          POSTGRES_PASSWORD: ${{ github.run_id }}_migrator_ci
+          POSTGRES_DB: retryline
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U retryline_migrator -d retryline"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      elasticmq:
+        image: softwaremill/elasticmq-native:1.7.1
+        ports:
+          - 9324:9324
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Format check
+        run: pnpm format:check
+
+      - name: Build
+        run: pnpm build
+
+      - name: Generate ephemeral CI database credentials and migrate
+        run: |
+          MIG_PW="${{ github.run_id }}_migrator_ci"
+          ING_PW="$(openssl rand -hex 16)"
+          MGT_PW="$(openssl rand -hex 16)"
+          SCH_PW="$(openssl rand -hex 16)"
+          WRK_PW="$(openssl rand -hex 16)"
+          ENC_KEY="$(openssl rand -hex 32)"
+          {
+            echo "APP_NAME=Retryline"
+            echo "NODE_ENV=test"
+            echo "COOKIE_SECURE=false"
+            echo "ALLOW_INSECURE_TARGETS=true"
+            echo "SIGNING_KEY_ENCRYPTION_KEY=$ENC_KEY"
+            echo "DB_PASSWORD_INGESTION=$ING_PW"
+            echo "DB_PASSWORD_MANAGEMENT=$MGT_PW"
+            echo "DB_PASSWORD_SCHEDULER=$SCH_PW"
+            echo "DB_PASSWORD_WORKER=$WRK_PW"
+            echo "DATABASE_URL_MIGRATOR=postgresql://retryline_migrator:${MIG_PW}@localhost:5432/retryline"
+            echo "DATABASE_URL_INGESTION=postgresql://retryline_ingestion:${ING_PW}@localhost:5432/retryline"
+            echo "DATABASE_URL_MANAGEMENT=postgresql://retryline_management:${MGT_PW}@localhost:5432/retryline"
+            echo "DATABASE_URL_SCHEDULER=postgresql://retryline_scheduler:${SCH_PW}@localhost:5432/retryline"
+            echo "DATABASE_URL_WORKER=postgresql://retryline_worker:${WRK_PW}@localhost:5432/retryline"
+            echo "REDIS_URL=redis://localhost:6379"
+            echo "SQS_ENDPOINT=http://localhost:9324"
+          } >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: Run migrations and sync service roles
+        run: |
+          pnpm migrate
+          pnpm db:sync-roles
+
+      - name: Run tests
+        run: pnpm test

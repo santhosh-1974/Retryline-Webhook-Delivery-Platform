@@ -1,0 +1,56 @@
+:root {
+  --color-ink: #1a1d1f;
+  --color-muted: #5b6368;
+  --color-surface: #ffffff;
+  --color-panel: #f3f5f5;
+  --color-line: #d5dadc;
+  --color-accent: #0b6e5f;
+  --color-danger: #b3261e;
+  --color-warning: #7a5200;
+
+  --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+
+  --text-14: 14px;
+  --text-16: 16px;
+  --text-20: 20px;
+  --text-28: 28px;
+  --text-40: 40px;
+
+  --space-4: 4px;
+  --space-8: 8px;
+  --space-12: 12px;
+  --space-16: 16px;
+  --space-24: 24px;
+  --space-32: 32px;
+  --space-48: 48px;
+
+  --radius-sm: 4px;
+  --max-width-public: 1040px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: var(--color-surface);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-16);
+  line-height: 1.5;
+}
+
+code,
+pre,
+.mono {
+  font-family: var(--font-mono);
+}
+
+.page-container {
+  max-width: var(--max-width-public);
+  padding: var(--space-32) var(--space-24);
+}
