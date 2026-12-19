@@ -91,13 +91,14 @@ describe('management-api', () => {
 
         if (redis) {
           const rlEmail = `rl-user-${Date.now()}@example.com`;
-          for (let i = 0; i < 4; i++) {
+          // 1 earlier badLogin + 3 here = 4 attempts from loopback IP so far
+          for (let i = 0; i < 3; i++) {
             const fail = await request(app)
               .post('/api/auth/login')
               .send({ email: rlEmail, password: 'wrong-password-1234' });
             expect(fail.status).toBe(401);
           }
-          // 5th attempt in window still checked (401); 6th attempt rate-limited (429)
+          // 5th attempt from this IP is still allowed (401); 6th attempt is rate-limited (429)
           const fifth = await request(app)
             .post('/api/auth/login')
             .send({ email: rlEmail, password: 'wrong-password-1234' });

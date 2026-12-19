@@ -1,0 +1,38 @@
+FROM node:22-alpine AS build
+WORKDIR /app
+RUN corepack enable
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY packages/config/package.json packages/config/tsconfig.json ./packages/config/
+COPY packages/shared/package.json packages/shared/tsconfig.json ./packages/shared/
+COPY packages/db/package.json packages/db/tsconfig.json ./packages/db/
+COPY apps/ingestion-api/package.json apps/ingestion-api/tsconfig.json ./apps/ingestion-api/
+COPY apps/management-api/package.json apps/management-api/tsconfig.json ./apps/management-api/
+COPY apps/scheduler/package.json apps/scheduler/tsconfig.json ./apps/scheduler/
+COPY apps/worker/package.json apps/worker/tsconfig.json ./apps/worker/
+
+RUN pnpm install --frozen-lockfile --filter @retryline/ingestion-api --filter @retryline/management-api --filter @retryline/scheduler --filter @retryline/worker --filter @retryline/db
+
+COPY packages ./packages
+COPY apps/ingestion-api ./apps/ingestion-api
+COPY apps/management-api ./apps/management-api
+COPY apps/scheduler ./apps/scheduler
+COPY apps/worker ./apps/worker
+COPY migrations ./migrations
+
+RUN pnpm --filter @retryline/config --filter @retryline/shared --filter @retryline/db --filter @retryline/ingestion-api --filter @retryline/management-api --filter @retryline/scheduler --filter @retryline/worker build
+
+FROM node:22-alpine AS runtime
+WORKDIR /app
+ENV NODE_ENV=production
+
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/packages ./packages
+COPY --from=build /app/apps ./apps
+COPY --from=build /app/migrations ./migrations
+COPY --from=build /app/package.json ./package.json
+
+USER node
+ARG SERVICE_APP=ingestion-api
+ENV SERVICE_DIR=apps/${SERVICE_APP}
+CMD ["sh", "-c", "node ${SERVICE_DIR}/dist/index.js"]

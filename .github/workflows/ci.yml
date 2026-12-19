@@ -96,3 +96,12 @@ jobs:
 
       - name: Run tests
         run: pnpm test
+
+      - name: Verify pg_dump backup and pg_restore cycle
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+          DUMP_FILE="$(mktemp /tmp/ci-backup-XXXXXX.dump)"
+          pg_dump --format=custom --no-owner --no-privileges "$DATABASE_URL_MIGRATOR" --file="$DUMP_FILE"
+          BACKUP_FILE="$DUMP_FILE" bash deploy/restore-test.sh
+          rm -f "$DUMP_FILE"
+        shell: bash

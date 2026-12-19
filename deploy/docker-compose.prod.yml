@@ -1,0 +1,129 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-retryline_migrator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-retryline}
+    volumes:
+      - retryline_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'pg_isready -U ${POSTGRES_USER:-retryline_migrator} -d ${POSTGRES_DB:-retryline}',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  ingestion-api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE_APP: ingestion-api
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      NODE_ENV: production
+      DATABASE_URL_INGESTION: postgresql://retryline_ingestion:${DB_PASSWORD_INGESTION:?Set DB_PASSWORD_INGESTION}@postgres:5432/${POSTGRES_DB:-retryline}
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  management-api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE_APP: management-api
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      NODE_ENV: production
+      COOKIE_SECURE: 'true'
+      ALLOW_INSECURE_TARGETS: 'false'
+      DATABASE_URL_MANAGEMENT: postgresql://retryline_management:${DB_PASSWORD_MANAGEMENT:?Set DB_PASSWORD_MANAGEMENT}@postgres:5432/${POSTGRES_DB:-retryline}
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  scheduler:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE_APP: scheduler
+    restart: unless-stopped
+    deploy:
+      replicas: 2
+    env_file:
+      - ../.env
+    environment:
+      NODE_ENV: production
+      DATABASE_URL_SCHEDULER: postgresql://retryline_scheduler:${DB_PASSWORD_SCHEDULER:?Set DB_PASSWORD_SCHEDULER}@postgres:5432/${POSTGRES_DB:-retryline}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE_APP: worker
+    restart: unless-stopped
+    deploy:
+      replicas: 2
+    env_file:
+      - ../.env
+    environment:
+      NODE_ENV: production
+      ALLOW_INSECURE_TARGETS: 'false'
+      DATABASE_URL_WORKER: postgresql://retryline_worker:${DB_PASSWORD_WORKER:?Set DB_PASSWORD_WORKER}@postgres:5432/${POSTGRES_DB:-retryline}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  caddy:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN in .env}
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+      - caddy_logs:/var/log/caddy
+    depends_on:
+      - ingestion-api
+      - management-api
+
+volumes:
+  retryline_pgdata:
+  caddy_data:
+  caddy_config:
+  caddy_logs:
