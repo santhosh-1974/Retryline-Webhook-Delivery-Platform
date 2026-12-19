@@ -95,7 +95,7 @@ jobs:
           pnpm db:sync-roles
 
       - name: Run tests
-        run: pnpm test
+        run: pnpm test -- --reporter=default --reporter=github-actions
 
       - name: Verify pg_dump backup and pg_restore cycle
         run: |

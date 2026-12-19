@@ -34,12 +34,14 @@ async function startScheduler(): Promise<void> {
 
   let stopped = false;
   let lastRetentionAt = 0;
+  let roundRobinCursor: string | null = null;
   const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
   const loop = async (): Promise<void> => {
     while (!stopped) {
       try {
-        await runSchedulerTick(pool, queue, {}, logger);
+        const tick = await runSchedulerTick(pool, queue, { roundRobinCursor }, logger);
+        roundRobinCursor = tick.nextCursor;
         if (Date.now() - lastRetentionAt >= ONE_DAY_MS) {
           await runRetentionCleanup(pool, logger);
           lastRetentionAt = Date.now();

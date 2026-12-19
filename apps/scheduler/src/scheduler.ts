@@ -6,16 +6,42 @@ import {
   type Logger,
 } from '@retryline/shared';
 
+export const MAX_IN_FLIGHT_PER_APP = 50;
+
 export interface SchedulerTickResult {
   recovered: number;
   expired: number;
   claimed: number;
   enqueued: number;
+  nextCursor: string | null;
 }
 
 export interface ClaimOptions {
   batchSize?: number;
+  roundRobinCursor?: string | null;
   simulateCrashBeforeSqsSend?: boolean;
+}
+
+/** Compute per-app claim slices so one flooding application cannot consume the entire tick. */
+export function computeFairAppSlices(appIds: string[], totalBudget: number): Map<string, number> {
+  const slices = new Map<string, number>();
+  if (appIds.length === 0 || totalBudget <= 0) return slices;
+  const base = Math.max(1, Math.floor(totalBudget / appIds.length));
+  let remaining = totalBudget;
+  for (const id of appIds) {
+    if (remaining <= 0) break;
+    const give = Math.min(base, remaining);
+    slices.set(id, give);
+    remaining -= give;
+  }
+  let idx = 0;
+  while (remaining > 0) {
+    const id = appIds[idx % appIds.length]!;
+    slices.set(id, (slices.get(id) ?? 0) + 1);
+    remaining -= 1;
+    idx += 1;
+  }
+  return slices;
 }
 
 /**
@@ -110,106 +136,176 @@ export async function expireOldDeliveries(
 }
 
 /**
- * Claim due `pending` deliveries with `FOR UPDATE SKIP LOCKED`, move them to `queued`
- * with a bumped `lease_token` and 5-minute lease, commit, and publish `{ deliveryId, leaseToken }` to SQS.
+ * Claim due `pending` deliveries using round-robin across applications (`FOR NO KEY UPDATE SKIP LOCKED`),
+ * respecting 50 in-flight per application and per-endpoint `current_limit` (max 5, 1 for breaker probe),
+ * then publish `{ deliveryId, leaseToken }` to SQS after commit.
  */
 export async function claimDueDeliveries(
   pool: Pool,
   queue: DeliveryQueue,
   options: ClaimOptions = {},
   logger: Logger = createLogger('scheduler'),
-): Promise<{ claimed: number; enqueued: number; messages: DeliveryQueueMessage[] }> {
+): Promise<{
+  claimed: number;
+  enqueued: number;
+  messages: DeliveryQueueMessage[];
+  nextCursor: string | null;
+}> {
   const batchSize = options.batchSize ?? 50;
+  const cursor = options.roundRobinCursor ?? '';
   const client = await pool.connect();
   const claimedMessages: Array<DeliveryQueueMessage & { eventId: string }> = [];
+  let nextCursor: string | null = options.roundRobinCursor ?? null;
 
   try {
     await client.query('begin');
 
-    const endpointsRes = await client.query<{
-      id: string;
-      breaker_state: 'closed' | 'open' | 'half_open';
-      current_limit: number;
-    }>(
-      `select ep.id, ep.breaker_state, ep.current_limit
-       from endpoints ep
-       where ep.status = 'active'
-         and (
-           ep.breaker_state = 'closed'
-           or ep.breaker_state = 'half_open'
-           or (ep.breaker_state = 'open' and (ep.open_until is null or ep.open_until <= now()))
-         )
-         and exists (
-           select 1
-           from deliveries d
-           where d.endpoint_id = ep.id
-             and d.status = 'pending'
-             and d.next_attempt_at <= now()
-             and d.expires_at > now()
-         )
-       order by ep.id asc
-       for update of ep skip locked
+    // 1. Pick applications with due work in circular round-robin order and lock with FOR NO KEY UPDATE SKIP LOCKED
+    const appsRes = await client.query<{ id: string }>(
+      `select a.id
+       from applications a
+       where exists (
+         select 1
+         from deliveries d
+         join endpoints ep on ep.id = d.endpoint_id
+         where d.application_id = a.id
+           and d.status = 'pending'
+           and d.next_attempt_at <= now()
+           and d.expires_at > now()
+           and ep.status = 'active'
+           and (
+             ep.breaker_state = 'closed'
+             or ep.breaker_state = 'half_open'
+             or (ep.breaker_state = 'open' and (ep.open_until is null or ep.open_until <= now()))
+           )
+       )
+       order by (a.id <= $1) asc, a.id asc
+       for no key update of a skip locked
        limit 50`,
+      [cursor],
     );
 
-    let remaining = batchSize;
-    for (const ep of endpointsRes.rows) {
-      if (remaining <= 0) break;
+    const appIds = appsRes.rows.map((r) => r.id);
+    if (appIds.length > 0) {
+      nextCursor = appIds[appIds.length - 1]!;
+    }
 
-      const inFlightRes = await client.query<{ cnt: number }>(
-        `select count(*)::int as cnt
-         from deliveries
-         where endpoint_id = $1
-           and status in ('queued', 'delivering')`,
-        [ep.id],
-      );
-      const inFlight = inFlightRes.rows[0]?.cnt ?? 0;
+    const fairSlices = computeFairAppSlices(appIds, batchSize);
+    let remainingTotal = batchSize;
 
-      const isProbe = ep.breaker_state === 'open' || ep.breaker_state === 'half_open';
-      const maxAllowed = isProbe ? 1 : ep.current_limit;
-      const allowance = Math.min(Math.max(0, maxAllowed - inFlight), remaining);
-      if (allowance <= 0) continue;
+    // Two-pass allocation: pass 1 uses each app's fair slice; pass 2 uses leftover capacity if any app hit its cap
+    for (let pass = 0; pass < 2 && remainingTotal > 0; pass++) {
+      for (const appId of appIds) {
+        if (remainingTotal <= 0) break;
 
-      const res = await client.query<{
-        delivery_id: string;
-        lease_token: string;
-        event_id: string;
-      }>(
-        `with due as (
-           select d.id
-           from deliveries d
-           where d.endpoint_id = $1
-             and d.status = 'pending'
-             and d.next_attempt_at <= now()
-             and d.expires_at > now()
-           order by d.next_attempt_at asc, d.created_at asc
-           for update of d skip locked
-           limit $2
-         )
-         update deliveries d
-         set status = 'queued',
-             lease_token = d.lease_token + 1,
-             lease_expires_at = now() + interval '5 minutes'
-         from due
-         where d.id = due.id
-         returning d.id as delivery_id, d.lease_token::text as lease_token, d.event_id`,
-        [ep.id, allowance],
-      );
+        const appInFlightRes = await client.query<{ cnt: number }>(
+          `select count(*)::int as cnt
+           from deliveries
+           where application_id = $1
+             and status in ('queued', 'delivering')`,
+          [appId],
+        );
+        const appInFlight = appInFlightRes.rows[0]?.cnt ?? 0;
+        const appAvailable = Math.max(0, MAX_IN_FLIGHT_PER_APP - appInFlight);
+        if (appAvailable <= 0) continue;
 
-      if (res.rows.length > 0) {
-        if (ep.breaker_state === 'open') {
-          await client.query(`update endpoints set breaker_state = 'half_open' where id = $1`, [
-            ep.id,
-          ]);
+        let appBudget =
+          pass === 0
+            ? Math.min(fairSlices.get(appId) ?? 1, appAvailable, remainingTotal)
+            : Math.min(appAvailable, remainingTotal);
+        if (appBudget <= 0) continue;
+
+        const endpointsRes = await client.query<{
+          id: string;
+          breaker_state: 'closed' | 'open' | 'half_open';
+          current_limit: number;
+        }>(
+          `select ep.id, ep.breaker_state, ep.current_limit
+           from endpoints ep
+           where ep.application_id = $1
+             and ep.status = 'active'
+             and (
+               ep.breaker_state = 'closed'
+               or ep.breaker_state = 'half_open'
+               or (ep.breaker_state = 'open' and (ep.open_until is null or ep.open_until <= now()))
+             )
+             and exists (
+               select 1
+               from deliveries d
+               where d.endpoint_id = ep.id
+                 and d.status = 'pending'
+                 and d.next_attempt_at <= now()
+                 and d.expires_at > now()
+             )
+           order by ep.id asc
+           for update of ep skip locked`,
+          [appId],
+        );
+
+        for (const ep of endpointsRes.rows) {
+          if (appBudget <= 0 || remainingTotal <= 0) break;
+
+          const epInFlightRes = await client.query<{ cnt: number }>(
+            `select count(*)::int as cnt
+             from deliveries
+             where endpoint_id = $1
+               and status in ('queued', 'delivering')`,
+            [ep.id],
+          );
+          const epInFlight = epInFlightRes.rows[0]?.cnt ?? 0;
+
+          const isProbe = ep.breaker_state === 'open' || ep.breaker_state === 'half_open';
+          const maxEpAllowed = isProbe ? 1 : ep.current_limit;
+          const allowance = Math.min(
+            Math.max(0, maxEpAllowed - epInFlight),
+            appBudget,
+            remainingTotal,
+          );
+          if (allowance <= 0) continue;
+
+          const res = await client.query<{
+            delivery_id: string;
+            lease_token: string;
+            event_id: string;
+          }>(
+            `with due as (
+               select d.id
+               from deliveries d
+               where d.endpoint_id = $1
+                 and d.status = 'pending'
+                 and d.next_attempt_at <= now()
+                 and d.expires_at > now()
+               order by d.next_attempt_at asc, d.created_at asc
+               for update of d skip locked
+               limit $2
+             )
+             update deliveries d
+             set status = 'queued',
+                 lease_token = d.lease_token + 1,
+                 lease_expires_at = now() + interval '5 minutes'
+             from due
+             where d.id = due.id
+             returning d.id as delivery_id, d.lease_token::text as lease_token, d.event_id`,
+            [ep.id, allowance],
+          );
+
+          if (res.rows.length > 0) {
+            if (ep.breaker_state === 'open') {
+              await client.query(`update endpoints set breaker_state = 'half_open' where id = $1`, [
+                ep.id,
+              ]);
+            }
+            for (const r of res.rows) {
+              claimedMessages.push({
+                deliveryId: r.delivery_id,
+                leaseToken: r.lease_token,
+                eventId: r.event_id,
+              });
+            }
+            appBudget -= res.rows.length;
+            remainingTotal -= res.rows.length;
+          }
         }
-        for (const r of res.rows) {
-          claimedMessages.push({
-            deliveryId: r.delivery_id,
-            leaseToken: r.lease_token,
-            eventId: r.event_id,
-          });
-        }
-        remaining -= res.rows.length;
       }
     }
 
@@ -226,6 +322,7 @@ export async function claimDueDeliveries(
       claimed: claimedMessages.length,
       enqueued: 0,
       messages: claimedMessages.map(({ deliveryId, leaseToken }) => ({ deliveryId, leaseToken })),
+      nextCursor,
     };
   }
 
@@ -250,6 +347,7 @@ export async function claimDueDeliveries(
     claimed: claimedMessages.length,
     enqueued,
     messages: claimedMessages.map(({ deliveryId, leaseToken }) => ({ deliveryId, leaseToken })),
+    nextCursor,
   };
 }
 
@@ -298,6 +396,6 @@ export async function runSchedulerTick(
 ): Promise<SchedulerTickResult> {
   const recovered = await recoverExpiredLeases(pool, logger);
   const expired = await expireOldDeliveries(pool, logger);
-  const { claimed, enqueued } = await claimDueDeliveries(pool, queue, options, logger);
-  return { recovered, expired, claimed, enqueued };
+  const { claimed, enqueued, nextCursor } = await claimDueDeliveries(pool, queue, options, logger);
+  return { recovered, expired, claimed, enqueued, nextCursor };
 }

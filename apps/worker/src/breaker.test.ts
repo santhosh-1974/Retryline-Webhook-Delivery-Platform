@@ -311,6 +311,11 @@ describe('Phase 6 circuit breaker', () => {
           cooldown_seconds: 30,
         });
 
+        // Clear any leftover pending deliveries from earlier failure phases so each ramp step sends exactly 1 event
+        await migratorPool.query('delete from deliveries where endpoint_id = $1', [
+          seeded.endpointId,
+        ]);
+
         // Subsequent successes ramp current_limit: 1 -> 2 -> 4 -> 5
         const observedLimits: number[] = [];
         for (let i = 0; i < 3; i++) {
