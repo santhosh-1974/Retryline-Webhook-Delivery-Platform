@@ -136,7 +136,20 @@ export async function expireOldDeliveries(
 }
 
 /**
- * Claim due `pending` deliveries using round-robin across applications (`FOR NO KEY UPDATE SKIP LOCKED`),
+ * Pure helper mirroring the SQL head-of-line rule for ordered delivery streams.
+ * Returns true if the delivery is unordered or all prior sequences are succeeded/skipped.
+ */
+export function isHeadOfOrderingStream(
+  orderingKey: string | null,
+  seq: number | null,
+  priorStatuses: Array<'pending' | 'queued' | 'delivering' | 'succeeded' | 'dead' | 'skipped'>,
+): boolean {
+  if (orderingKey === null || seq === null) return true;
+  return priorStatuses.every((st) => st === 'succeeded' || st === 'skipped');
+}
+
+/**
+ * Claim due `pending` deliveries using round-robin across applications (`FOR NO KEY UPDATE` on applications in canonical ID order + `FOR UPDATE OF d SKIP LOCKED`),
  * respecting 50 in-flight per application and per-endpoint `current_limit` (max 5, 1 for breaker probe),
  * then publish `{ deliveryId, leaseToken }` to SQS after commit.
  */
@@ -172,6 +185,17 @@ export async function claimDueDeliveries(
            and d.status = 'pending'
            and d.next_attempt_at <= now()
            and d.expires_at > now()
+           and (
+             d.ordering_key is null
+             or not exists (
+               select 1
+               from deliveries prev
+               where prev.endpoint_id = d.endpoint_id
+                 and prev.ordering_key = d.ordering_key
+                 and prev.seq < d.seq
+                 and prev.status not in ('succeeded', 'skipped')
+             )
+           )
            and ep.status = 'active'
            and (
              ep.breaker_state = 'closed'
@@ -180,7 +204,6 @@ export async function claimDueDeliveries(
            )
        )
        order by (a.id <= $1) asc, a.id asc
-       for no key update of a skip locked
        limit 50`,
       [cursor],
     );
@@ -188,6 +211,11 @@ export async function claimDueDeliveries(
     const appIds = appsRes.rows.map((r) => r.id);
     if (appIds.length > 0) {
       nextCursor = appIds[appIds.length - 1]!;
+      // Lock in canonical id asc order so concurrent schedulers serialize per-app without deadlocks
+      await client.query(
+        `select id from applications where id = any($1) order by id asc for no key update`,
+        [appIds],
+      );
     }
 
     const fairSlices = computeFairAppSlices(appIds, batchSize);
@@ -236,9 +264,20 @@ export async function claimDueDeliveries(
                  and d.status = 'pending'
                  and d.next_attempt_at <= now()
                  and d.expires_at > now()
+                 and (
+                   d.ordering_key is null
+                   or not exists (
+                     select 1
+                     from deliveries prev
+                     where prev.endpoint_id = d.endpoint_id
+                       and prev.ordering_key = d.ordering_key
+                       and prev.seq < d.seq
+                       and prev.status not in ('succeeded', 'skipped')
+                   )
+                 )
              )
            order by ep.id asc
-           for update of ep skip locked`,
+           for update of ep`,
           [appId],
         );
 
@@ -275,6 +314,17 @@ export async function claimDueDeliveries(
                  and d.status = 'pending'
                  and d.next_attempt_at <= now()
                  and d.expires_at > now()
+                 and (
+                   d.ordering_key is null
+                   or not exists (
+                     select 1
+                     from deliveries prev
+                     where prev.endpoint_id = d.endpoint_id
+                       and prev.ordering_key = d.ordering_key
+                       and prev.seq < d.seq
+                       and prev.status not in ('succeeded', 'skipped')
+                   )
+                 )
                order by d.next_attempt_at asc, d.created_at asc
                for update of d skip locked
                limit $2
