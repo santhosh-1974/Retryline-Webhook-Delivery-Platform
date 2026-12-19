@@ -121,45 +121,99 @@ export async function claimDueDeliveries(
 ): Promise<{ claimed: number; enqueued: number; messages: DeliveryQueueMessage[] }> {
   const batchSize = options.batchSize ?? 50;
   const client = await pool.connect();
-  let claimedMessages: Array<DeliveryQueueMessage & { eventId: string }>;
+  const claimedMessages: Array<DeliveryQueueMessage & { eventId: string }> = [];
 
   try {
     await client.query('begin');
 
-    const res = await client.query<{
-      delivery_id: string;
-      lease_token: string;
-      event_id: string;
+    const endpointsRes = await client.query<{
+      id: string;
+      breaker_state: 'closed' | 'open' | 'half_open';
+      current_limit: number;
     }>(
-      `with due as (
-         select d.id
-         from deliveries d
-         join endpoints ep on ep.id = d.endpoint_id
-         where d.status = 'pending'
-           and d.next_attempt_at <= now()
-           and d.expires_at > now()
-           and ep.status = 'active'
-         order by d.next_attempt_at asc, d.created_at asc
-         for update of d skip locked
-         limit $1
-       )
-       update deliveries d
-       set status = 'queued',
-           lease_token = d.lease_token + 1,
-           lease_expires_at = now() + interval '5 minutes'
-       from due
-       where d.id = due.id
-       returning d.id as delivery_id, d.lease_token::text as lease_token, d.event_id`,
-      [batchSize],
+      `select ep.id, ep.breaker_state, ep.current_limit
+       from endpoints ep
+       where ep.status = 'active'
+         and (
+           ep.breaker_state = 'closed'
+           or ep.breaker_state = 'half_open'
+           or (ep.breaker_state = 'open' and (ep.open_until is null or ep.open_until <= now()))
+         )
+         and exists (
+           select 1
+           from deliveries d
+           where d.endpoint_id = ep.id
+             and d.status = 'pending'
+             and d.next_attempt_at <= now()
+             and d.expires_at > now()
+         )
+       order by ep.id asc
+       for update of ep skip locked
+       limit 50`,
     );
 
-    await client.query('commit');
+    let remaining = batchSize;
+    for (const ep of endpointsRes.rows) {
+      if (remaining <= 0) break;
 
-    claimedMessages = res.rows.map((r) => ({
-      deliveryId: r.delivery_id,
-      leaseToken: r.lease_token,
-      eventId: r.event_id,
-    }));
+      const inFlightRes = await client.query<{ cnt: number }>(
+        `select count(*)::int as cnt
+         from deliveries
+         where endpoint_id = $1
+           and status in ('queued', 'delivering')`,
+        [ep.id],
+      );
+      const inFlight = inFlightRes.rows[0]?.cnt ?? 0;
+
+      const isProbe = ep.breaker_state === 'open' || ep.breaker_state === 'half_open';
+      const maxAllowed = isProbe ? 1 : ep.current_limit;
+      const allowance = Math.min(Math.max(0, maxAllowed - inFlight), remaining);
+      if (allowance <= 0) continue;
+
+      const res = await client.query<{
+        delivery_id: string;
+        lease_token: string;
+        event_id: string;
+      }>(
+        `with due as (
+           select d.id
+           from deliveries d
+           where d.endpoint_id = $1
+             and d.status = 'pending'
+             and d.next_attempt_at <= now()
+             and d.expires_at > now()
+           order by d.next_attempt_at asc, d.created_at asc
+           for update of d skip locked
+           limit $2
+         )
+         update deliveries d
+         set status = 'queued',
+             lease_token = d.lease_token + 1,
+             lease_expires_at = now() + interval '5 minutes'
+         from due
+         where d.id = due.id
+         returning d.id as delivery_id, d.lease_token::text as lease_token, d.event_id`,
+        [ep.id, allowance],
+      );
+
+      if (res.rows.length > 0) {
+        if (ep.breaker_state === 'open') {
+          await client.query(`update endpoints set breaker_state = 'half_open' where id = $1`, [
+            ep.id,
+          ]);
+        }
+        for (const r of res.rows) {
+          claimedMessages.push({
+            deliveryId: r.delivery_id,
+            leaseToken: r.lease_token,
+            eventId: r.event_id,
+          });
+        }
+        remaining -= res.rows.length;
+      }
+    }
+
+    await client.query('commit');
   } catch (error) {
     await client.query('rollback');
     throw error;

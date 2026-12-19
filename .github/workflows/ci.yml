@@ -99,9 +99,11 @@ jobs:
 
       - name: Verify pg_dump backup and pg_restore cycle
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
-          DUMP_FILE="$(mktemp /tmp/ci-backup-XXXXXX.dump)"
-          pg_dump --format=custom --no-owner --no-privileges "$DATABASE_URL_MIGRATOR" --file="$DUMP_FILE"
-          BACKUP_FILE="$DUMP_FILE" bash deploy/restore-test.sh
-          rm -f "$DUMP_FILE"
+          DUMP_DIR="$(mktemp -d)"
+          docker run --rm --network host -v "$DUMP_DIR:/backup" postgres:16-alpine \
+            pg_dump --format=custom --no-owner --no-privileges "$DATABASE_URL_MIGRATOR" --file=/backup/ci.dump
+          docker run --rm --network host -v "$DUMP_DIR:/backup" -v "$PWD/deploy:/deploy" \
+            -e DATABASE_URL_MIGRATOR="$DATABASE_URL_MIGRATOR" -e BACKUP_FILE=/backup/ci.dump \
+            postgres:16-alpine sh /deploy/restore-test.sh
+          rm -rf "$DUMP_DIR"
         shell: bash

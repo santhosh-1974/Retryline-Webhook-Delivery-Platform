@@ -1,5 +1,5 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env sh
+set -eu
 
 : "${DATABASE_URL_MIGRATOR:?DATABASE_URL_MIGRATOR is required}"
 : "${BACKUP_FILE:?BACKUP_FILE path to .dump file is required}"

@@ -17,6 +17,105 @@ import {
 
 const MAX_RESPONSE_EXCERPT_CHARS = 4096;
 
+export interface BreakerSnapshot {
+  breakerState: 'closed' | 'open' | 'half_open';
+  consecutiveFailures: number;
+  cooldownSeconds: number;
+  currentLimit: number;
+}
+
+export interface BreakerUpdate {
+  breakerState: 'closed' | 'open' | 'half_open';
+  consecutiveFailures: number;
+  cooldownSeconds: number;
+  openSeconds: number | null;
+  currentLimit: number;
+}
+
+/** Pure circuit breaker transition helper used by worker after each delivery attempt. */
+export function computeBreakerTransition(
+  ep: BreakerSnapshot,
+  statusCode: number | null,
+): BreakerUpdate {
+  const isSuccess = statusCode !== null && statusCode >= 200 && statusCode < 300;
+  if (isSuccess) {
+    return {
+      breakerState: 'closed',
+      consecutiveFailures: 0,
+      cooldownSeconds: 30,
+      openSeconds: null,
+      currentLimit: ep.breakerState === 'half_open' ? 1 : Math.min(5, ep.currentLimit * 2),
+    };
+  }
+
+  if (statusCode === 410) {
+    return {
+      breakerState: ep.breakerState,
+      consecutiveFailures: ep.consecutiveFailures,
+      cooldownSeconds: ep.cooldownSeconds,
+      openSeconds: null,
+      currentLimit: ep.currentLimit,
+    };
+  }
+
+  if (statusCode === 429) {
+    if (ep.breakerState === 'half_open') {
+      return {
+        breakerState: 'open',
+        consecutiveFailures: ep.consecutiveFailures,
+        cooldownSeconds: ep.cooldownSeconds,
+        openSeconds: ep.cooldownSeconds,
+        currentLimit: ep.currentLimit,
+      };
+    }
+    return {
+      breakerState: ep.breakerState,
+      consecutiveFailures: ep.consecutiveFailures,
+      cooldownSeconds: ep.cooldownSeconds,
+      openSeconds: null,
+      currentLimit: ep.currentLimit,
+    };
+  }
+
+  if (ep.breakerState === 'half_open') {
+    const nextCooldown = Math.min(600, ep.cooldownSeconds * 2);
+    return {
+      breakerState: 'open',
+      consecutiveFailures: ep.consecutiveFailures + 1,
+      cooldownSeconds: nextCooldown,
+      openSeconds: nextCooldown,
+      currentLimit: 1,
+    };
+  }
+
+  if (ep.breakerState === 'closed') {
+    const nextFailures = ep.consecutiveFailures + 1;
+    if (nextFailures >= 5) {
+      return {
+        breakerState: 'open',
+        consecutiveFailures: nextFailures,
+        cooldownSeconds: 30,
+        openSeconds: 30,
+        currentLimit: 1,
+      };
+    }
+    return {
+      breakerState: 'closed',
+      consecutiveFailures: nextFailures,
+      cooldownSeconds: ep.cooldownSeconds,
+      openSeconds: null,
+      currentLimit: ep.currentLimit,
+    };
+  }
+
+  return {
+    breakerState: ep.breakerState,
+    consecutiveFailures: ep.consecutiveFailures,
+    cooldownSeconds: ep.cooldownSeconds,
+    openSeconds: null,
+    currentLimit: ep.currentLimit,
+  };
+}
 export interface WorkerProcessOptions {
   encryptionKey: Buffer;
   allowInsecureTargets?: boolean;
@@ -234,6 +333,29 @@ export async function processDeliveryMessage(
     const newAttemptCount = locked.attempt_count + 1;
     const isSuccess = statusCode !== null && statusCode >= 200 && statusCode < 300;
 
+    const epRes = await finishClient.query<{
+      breaker_state: 'closed' | 'open' | 'half_open';
+      consecutive_failures: number;
+      cooldown_seconds: number;
+      current_limit: number;
+    }>(
+      `select breaker_state, consecutive_failures, cooldown_seconds, current_limit
+       from endpoints
+       where id = $1
+       for update`,
+      [claimed.endpointId],
+    );
+    const ep = epRes.rows[0]!;
+    const nextBreaker = computeBreakerTransition(
+      {
+        breakerState: ep.breaker_state,
+        consecutiveFailures: ep.consecutive_failures,
+        cooldownSeconds: ep.cooldown_seconds,
+        currentLimit: ep.current_limit,
+      },
+      statusCode,
+    );
+
     if (isSuccess) {
       outcome = 'succeeded';
       await finishClient.query(
@@ -244,6 +366,23 @@ export async function processDeliveryMessage(
              completed_at = now()
          where id = $1`,
         [claimed.deliveryId, newAttemptCount],
+      );
+
+      await finishClient.query(
+        `update endpoints
+         set breaker_state = $2,
+             consecutive_failures = $3,
+             open_until = null,
+             cooldown_seconds = $4,
+             current_limit = $5
+         where id = $1`,
+        [
+          claimed.endpointId,
+          nextBreaker.breakerState,
+          nextBreaker.consecutiveFailures,
+          nextBreaker.cooldownSeconds,
+          nextBreaker.currentLimit,
+        ],
       );
     } else if (statusCode === 410) {
       outcome = 'dead';
@@ -304,6 +443,24 @@ export async function processDeliveryMessage(
           [claimed.deliveryId, newAttemptCount, nextAttemptAt],
         );
       }
+
+      await finishClient.query(
+        `update endpoints
+         set breaker_state = $2,
+             consecutive_failures = $3,
+             cooldown_seconds = $4,
+             open_until = case when $5::int is null then open_until else now() + ($5 * interval '1 second') end,
+             current_limit = $6
+         where id = $1`,
+        [
+          claimed.endpointId,
+          nextBreaker.breakerState,
+          nextBreaker.consecutiveFailures,
+          nextBreaker.cooldownSeconds,
+          nextBreaker.openSeconds,
+          nextBreaker.currentLimit,
+        ],
+      );
     }
 
     await finishClient.query(
