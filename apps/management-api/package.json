@@ -9,10 +9,12 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
+    "@node-rs/argon2": "2.2.2",
     "@retryline/config": "workspace:*",
     "@retryline/db": "workspace:*",
     "@retryline/shared": "workspace:*",
-    "express": "5.3.0"
+    "express": "5.3.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/express": "5.0.6"

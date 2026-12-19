@@ -39,6 +39,7 @@ const envSchema = z
     SQS_REGION: z.string().min(1).default('ap-south-1'),
     SQS_QUEUE_URL: z.string().min(1).optional(),
     SIGNING_KEY_ENCRYPTION_KEY: z.string().min(1).optional(),
+    APP_ORIGIN: z.string().min(1).optional(),
   })
   .superRefine((cfg, ctx) => {
     if (cfg.NODE_ENV === 'production' && !cfg.COOKIE_SECURE) {
